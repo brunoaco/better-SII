@@ -1,0 +1,296 @@
+// ==UserScript==
+// @name         SII - Descargar F29 de un año
+// @namespace    https://github.com/brunoaco/better-SII
+// @version      1.0.0
+// @description  Consulta los F29 de un año y descarga el PDF "Formulario" de cada declaración vigente.
+// @match        https://www4.sii.cl/rfiInternet/consulta/*
+// @run-at       document-idle
+// @noframes
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const ESPERA_LISTADO = 40000; // ms máximos esperando el listado
+  const ESPERA_URL = 15000;     // ms máximos esperando la URL de cada PDF
+  const PAUSA = 800;            // ms entre una descarga y la siguiente
+  const PRIMER_ANIO = 1983;
+
+  const MESES = {
+    ene: '01', feb: '02', mar: '03', abr: '04', may: '05', jun: '06',
+    jul: '07', ago: '08', sep: '09', oct: '10', nov: '11', dic: '12',
+  };
+
+  let trabajando = false;
+  let detener = false;
+
+  const texto = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : '');
+  const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function esperar(fn, max) {
+    const fin = Date.now() + max;
+    while (Date.now() < fin) {
+      const valor = fn();
+      if (valor) return valor;
+      if (detener) return null;
+      await dormir(150);
+    }
+    return null;
+  }
+
+  // ---------- Lectura de la página ----------
+
+  // Solo elementos visibles: el SII puede dejar en la página copias ocultas.
+  const visibles = (css) => [...document.querySelectorAll(css)].filter((e) => e.getClientRects().length);
+  const buscarSelects = () => visibles('#opcion-busqueda select');
+  const elegido = (sel) => (sel ? texto(sel.options[sel.selectedIndex]) : '');
+  const tieneOpcion = (sel, t) => [...sel.options].some((o) => texto(o) === t);
+  const selectFormulario = () => buscarSelects().find((s) => tieneOpcion(s, 'Formulario 29'));
+  // El primer select con años es el de "Anual"; el segundo es el de "Período".
+  const selectAnual = (anio) => buscarSelects().find((s) => tieneOpcion(s, String(anio)));
+
+  function elegir(sel, t) {
+    if (elegido(sel) === t) return;
+    sel.selectedIndex = [...sel.options].findIndex((o) => texto(o) === t);
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  // Lee todas las tablas "Declaraciones Vigentes", no solo la primera,
+  // por si queda en la página la de una consulta anterior.
+  function leerFilas() {
+    return [...document.querySelectorAll('table.tabla_internet')]
+      .filter((t) => texto(t.querySelector('.filter-title')) === 'Declaraciones Vigentes')
+      .flatMap((t) => [...t.rows])
+      .filter((f) => f.cells.length === 8 && !f.classList.contains('filter-label'))
+      .map((f) => {
+        const [mes, anioFila] = texto(f.cells[0]).split(' ');
+        return {
+          periodo: texto(f.cells[0]),
+          mes: MESES[(mes || '').slice(0, 3).toLowerCase()],
+          anio: anioFila,
+          folio: texto(f.cells[1]),
+          rut: texto(f.cells[2]),
+          estado: texto(f.cells[4]).toLowerCase(),
+          celdaFolio: f.cells[1].firstElementChild || f.cells[1],
+          enlace: [...f.cells[5].querySelectorAll('a')].find((a) => texto(a) === 'Formulario'),
+        };
+      });
+  }
+
+  function leerVigentes(anio) {
+    const porFolio = new Map();
+    leerFilas()
+      .filter((d) => d.estado === 'vigente' && d.anio === String(anio))
+      .forEach((d) => porFolio.set(d.folio, d)); // si se repite, vale la última
+    return [...porFolio.values()];
+  }
+
+  async function prepararBusqueda(anio) {
+    const form = selectFormulario();
+    if (!form) throw new Error('No encuentro el selector de formulario.');
+    elegir(form, 'Formulario 29');
+
+    const anual = visibles('#opcion-busqueda label').find((l) => texto(l).startsWith('Anual'));
+    const radio = anual && document.getElementById(anual.htmlFor);
+    if (radio && !radio.checked) radio.click();
+    await dormir(400);
+
+    const selAnio = selectAnual(anio);
+    if (!selAnio) throw new Error('El SII no ofrece el año ' + anio + '.');
+    elegir(selAnio, String(anio));
+    await dormir(400);
+
+    // La página puede reiniciar un selector al cambiar el otro: se vuelve a mirar.
+    return elegido(selectFormulario()) === 'Formulario 29' && elegido(selectAnual(anio)) === String(anio);
+  }
+
+  async function consultar(anio) {
+    // Si el listado de ese año ya está en pantalla (por ejemplo, consultado a mano), se usa.
+    if (elegido(selectFormulario()) === 'Formulario 29' && leerVigentes(anio).length) {
+      anotar('Uso el listado que ya está en pantalla.');
+      return leerVigentes(anio);
+    }
+
+    let lista = false;
+    for (let i = 0; i < 3 && !lista; i++) lista = await prepararBusqueda(anio);
+    if (!lista) throw new Error('El SII no dejó seleccionado el F29 y el año ' + anio + '.');
+
+    // Marca el listado anterior para no confundirlo con el nuevo.
+    leerFilas().forEach((d) => { d.celdaFolio.dataset.f29Anterior = '1'; });
+
+    const boton = visibles('#opcion-busqueda button').find((b) => texto(b) === 'Consultar');
+    if (!boton) throw new Error('No encuentro el botón Consultar.');
+    boton.click();
+
+    await esperar(() => leerVigentes(anio).some((d) => !d.celdaFolio.dataset.f29Anterior), ESPERA_LISTADO);
+    await dormir(500); // deja que terminen de dibujarse las filas
+    return leerVigentes(anio);
+  }
+
+  // Resumen de lo que ve el script, para poder revisar una consulta sin resultados.
+  function diagnostico(anio) {
+    const filas = leerFilas();
+    const unicos = (campo) => [...new Set(filas.map((d) => d[campo]))].join(', ') || '-';
+    return 'Diagnóstico: form=' + (elegido(selectFormulario()) || '-')
+      + ' | año=' + (elegido(selectAnual(anio)) || '-')
+      + ' | tablas=' + document.querySelectorAll('table.tabla_internet').length
+      + ' | filas=' + filas.length
+      + ' | años=' + unicos('anio')
+      + ' | estados=' + unicos('estado');
+  }
+
+  // ---------- Descarga ----------
+
+  // Hace clic en "Formulario", pero intercepta window.open para quedarse
+  // con la URL en vez de abrir la ventana.
+  async function capturarUrl(decl) {
+    const original = window.open;
+    let url = null;
+
+    const recibir = (u) => {
+      if (!u || u === 'about:blank') return;
+      const abs = new URL(u, document.baseURI);
+      const folio = abs.searchParams.get('folio');
+      if (folio && folio !== decl.folio) return; // respuesta atrasada de otra fila
+      url = abs.href;
+    };
+
+    window.open = function (u) {
+      recibir(u);
+      const ubicacion = { assign: recibir, replace: recibir, set href(v) { recibir(v); }, get href() { return url || ''; } };
+      return {
+        closed: false,
+        focus() {}, blur() {}, close() {}, moveTo() {}, resizeTo() {},
+        get location() { return ubicacion; },
+        set location(v) { recibir(v); },
+      };
+    };
+
+    try {
+      decl.enlace.click();
+      await esperar(() => url, ESPERA_URL);
+    } finally {
+      window.open = original;
+    }
+    if (!url && !detener) throw new Error('el SII no entregó el enlace del PDF');
+    return url;
+  }
+
+  async function descargar(decl) {
+    if (!decl.enlace) throw new Error('la fila no tiene enlace "Formulario"');
+    const url = await capturarUrl(decl);
+    if (!url) return false;
+
+    const resp = await fetch(url, { credentials: 'include' });
+    if (!resp.ok) throw new Error('el SII respondió ' + resp.status);
+    const datos = await resp.arrayBuffer();
+    const inicio = new TextDecoder('latin1').decode(datos.slice(0, 1024));
+    if (!inicio.includes('%PDF')) throw new Error('la respuesta no es un PDF (¿sesión vencida?)');
+
+    const blobUrl = URL.createObjectURL(new Blob([datos], { type: 'application/pdf' }));
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = `F29_${decl.anio}-${decl.mes || decl.periodo}_${decl.rut}_${decl.folio}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    return true;
+  }
+
+  async function ejecutar(anio) {
+    trabajando = true;
+    detener = false;
+    ui.boton.textContent = 'Detener';
+    ui.anio.disabled = true;
+    ui.log.textContent = '';
+    try {
+      anotar('Consultando ' + anio + '…');
+      const lista = await consultar(anio);
+      if (detener) { anotar('Detenido.'); return; }
+      if (!lista.length) {
+        anotar('No se encontraron F29 vigentes en ' + anio + '. Prueba con otro año.');
+        anotar(diagnostico(anio));
+        return;
+      }
+      anotar(lista.length + ' declaraciones vigentes.');
+
+      let bien = 0;
+      const fallas = [];
+      for (const decl of lista) {
+        if (detener) break;
+        try {
+          if (await descargar(decl)) { bien++; anotar('✓ ' + decl.periodo); }
+        } catch (e) {
+          fallas.push(decl.periodo);
+          anotar('✗ ' + decl.periodo + ': ' + e.message);
+        }
+        await dormir(PAUSA);
+      }
+      anotar((detener ? 'Detenido. ' : 'Listo. ') + bien + ' de ' + lista.length + ' enviados a Chrome.');
+      if (fallas.length) anotar('Fallaron: ' + fallas.join(', '));
+    } catch (e) {
+      anotar('Error: ' + e.message);
+    } finally {
+      trabajando = false;
+      ui.boton.disabled = false;
+      ui.boton.textContent = 'Descargar F29';
+      ui.anio.disabled = false;
+    }
+  }
+
+  // ---------- Panel ----------
+
+  const ui = {};
+
+  function anotar(t) {
+    const linea = document.createElement('div');
+    linea.textContent = t;
+    ui.log.appendChild(linea);
+    ui.log.scrollTop = ui.log.scrollHeight;
+  }
+
+  function crearPanel() {
+    const caja = document.createElement('div');
+    caja.id = 'f29-panel';
+    caja.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;width:250px;padding:12px;'
+      + 'background:#fff;color:#222;border:1px solid #337ab7;border-radius:6px;'
+      + 'box-shadow:0 2px 10px rgba(0,0,0,.25);font:13px Arial,sans-serif;display:none';
+
+    const titulo = document.createElement('div');
+    titulo.textContent = 'F29 vigentes del año';
+    titulo.style.cssText = 'font-weight:bold;margin-bottom:8px';
+
+    ui.anio = document.createElement('select');
+    ui.anio.style.cssText = 'padding:4px;margin-right:8px';
+    for (let a = new Date().getFullYear(); a >= PRIMER_ANIO; a--) ui.anio.add(new Option(a, a));
+
+    ui.boton = document.createElement('button');
+    ui.boton.type = 'button';
+    ui.boton.textContent = 'Descargar F29';
+    ui.boton.style.cssText = 'padding:5px 10px;background:#337ab7;color:#fff;border:0;border-radius:4px;cursor:pointer';
+    ui.boton.addEventListener('click', () => {
+      if (trabajando) {
+        detener = true;
+        ui.boton.disabled = true;
+        ui.boton.textContent = 'Deteniendo…';
+      } else {
+        ejecutar(ui.anio.value);
+      }
+    });
+
+    ui.log = document.createElement('div');
+    ui.log.style.cssText = 'margin-top:8px;max-height:190px;overflow:auto;line-height:1.5';
+
+    caja.append(titulo, ui.anio, ui.boton, ui.log);
+    document.body.appendChild(caja);
+    ui.caja = caja;
+  }
+
+  crearPanel();
+  // La página cambia de pantalla sin recargar: muestra el panel solo en la consulta.
+  setInterval(() => {
+    ui.caja.style.display = trabajando || selectFormulario() ? 'block' : 'none';
+  }, 700);
+})();
